@@ -32,6 +32,14 @@ Behavioral settings (live in $HERMES_HOME/gnosis.json, set via
                 gnosis_search (another assistant's memory, a knowledge base):
                 [{"space_id", "user_id", "label", "limit", "agent_id"?,
                 "visibility"?}]. Writes only ever go to space_id.
+  company_spaces — memory kept apart per company, for one assistant that
+                serves several: {"<slug>": {"space_id", "user_id"?,
+                "agent_id"?, "visibility"?, "read_spaces"?}}. A session whose
+                id names a company (session_company_pattern, default
+                "-c-<slug>" at the end) writes and recalls only that company's
+                space and searches only its read_spaces; one naming a company
+                not listed keeps no memory (fail closed); one naming none uses
+                the settings above.
 
 Matching GNOSIS_URL / GNOSIS_USER_ID / GNOSIS_AGENT_ID / GNOSIS_TENANT_ID /
 GNOSIS_TIMEOUT / GNOSIS_ADD_TIMEOUT / GNOSIS_RECALL_MODE env vars are read as
@@ -50,8 +58,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from ._compat import MemoryProvider, tool_error
+import re
+
 from ._config import (
     DEFAULT_AGENT_ID,
+    DEFAULT_SESSION_COMPANY_PATTERN,
     DEFAULT_RECALL_MODE,
     DEFAULT_SPACE_ID,
     DEFAULT_TENANT_ID,
@@ -78,6 +89,8 @@ _TOP_MEMORIES_WAIT_SECS = 1.0
 _TOP_MEMORIES_COUNT = 5
 
 _EDIT_DISABLED_MSG = "memory editing is disabled on the gnosis server"
+_COMPANY_OFF_MSG = ("No memory is kept for {company}'s conversations here: it has no "
+                    "memory space of its own, and another company's memory is never used.")
 
 # The default session_id used in the gnosis scope when hermes has not
 # provided one.
@@ -199,6 +212,12 @@ class GnosisMemoryProvider(MemoryProvider):
         self._space_id = DEFAULT_SPACE_ID
         self._visibility = DEFAULT_VISIBILITY
         self._read_spaces: List[Dict[str, Any]] = []
+        # Per-company memory (company_spaces): the company the current session
+        # names, whether memory is off for it, and the top-level settings the
+        # company entries replace (taken once, on the first scope applied).
+        self._company: Optional[str] = None
+        self._memory_off = False
+        self._base: Optional[Dict[str, Any]] = None
         self._recall_use_llm: Optional[bool] = None
         self._top_count = _TOP_MEMORIES_COUNT
         self._session_id = ""
@@ -211,7 +230,9 @@ class GnosisMemoryProvider(MemoryProvider):
         self._prefetch_thread: Optional[threading.Thread] = None
         self._top_memories_thread: Optional[threading.Thread] = None
         self._top_memories: List[str] = []
+        self._top_memories_key: Optional[tuple] = None
         self._prefetch_query = ""
+        self._prefetch_key: Optional[tuple] = None
         self._prefetch_result = ""
         self._prefetch_done = False
         # Circuit breaker state
@@ -275,6 +296,8 @@ class GnosisMemoryProvider(MemoryProvider):
         self._space_id = self._config.get("space_id") or DEFAULT_SPACE_ID
         self._visibility = self._config.get("visibility") or DEFAULT_VISIBILITY
         self._read_spaces = list(self._config.get("read_spaces") or [])
+        self._base = None
+        self._apply_session_scope()
         # recall_use_llm: false makes the per-turn "search" recall LLM-free
         # (~0.15 s instead of ~0.6 s); None keeps gnosis's default.
         flag = self._config.get("recall_use_llm")
@@ -320,11 +343,66 @@ class GnosisMemoryProvider(MemoryProvider):
         **kwargs,
     ) -> None:
         self._session_id = new_session_id or ""
-        if reset:
+        changed = self._apply_session_scope()
+        if reset or changed:
             with self._prefetch_lock:
                 self._prefetch_query = ""
+                self._prefetch_key = None
                 self._prefetch_result = ""
                 self._prefetch_done = False
+        if changed:
+            # The system prompt's top memories were the previous scope's.
+            self._top_memories = []
+            self._top_memories_key = None
+            if self._client is not None and not self._memory_off:
+                self._start_top_memories_fetch()
+
+    # -- Per-company scope ------------------------------------------------------
+
+    def _session_company(self) -> Optional[str]:
+        """The company slug the session id names, else None."""
+        pattern = self._config.get("session_company_pattern") or DEFAULT_SESSION_COMPANY_PATTERN
+        try:
+            found = re.search(pattern, self._session_id or "")
+        except re.error:
+            found = re.search(DEFAULT_SESSION_COMPANY_PATTERN, self._session_id or "")
+        return found.group(1) if found and found.groups() else None
+
+    def _apply_session_scope(self) -> bool:
+        """Point the space, identity and read spaces at the session's company.
+
+        No company named: the top-level settings, exactly as without
+        company_spaces. A company listed in company_spaces: its own space and
+        only its read_spaces. A company not listed: memory off (no reads, no
+        writes). Returns whether the scope changed.
+        """
+        if self._base is None:
+            self._base = {"space_id": self._space_id, "user_id": self._user_id,
+                          "agent_id": self._agent_id, "visibility": self._visibility,
+                          "read_spaces": list(self._read_spaces)}
+        before = self._scope_key()
+        base = self._base
+        company = self._session_company()
+        entry = (self._config.get("company_spaces") or {}).get(company) if company else None
+        self._company = company
+        self._memory_off = bool(company) and not isinstance(entry, dict)
+        source = entry if isinstance(entry, dict) else base
+        self._space_id = source.get("space_id") or base["space_id"]
+        self._user_id = source.get("user_id") or base["user_id"]
+        self._agent_id = source.get("agent_id") or base["agent_id"]
+        self._visibility = source.get("visibility") or base["visibility"]
+        if self._memory_off:
+            self._read_spaces = []
+        elif entry is not None:
+            self._read_spaces = list(entry.get("read_spaces") or [])
+        else:
+            self._read_spaces = list(base["read_spaces"])
+        return self._scope_key() != before
+
+    def _scope_key(self) -> tuple:
+        """What a cached recall belongs to: never reused across scopes."""
+        return (self._company, self._memory_off, self._space_id, self._user_id, self._agent_id,
+                self._visibility, tuple(sp.get("space_id") for sp in self._read_spaces))
 
     # -- Scope / metadata -------------------------------------------------------
 
@@ -355,21 +433,24 @@ class GnosisMemoryProvider(MemoryProvider):
         }
 
     def _search_read_spaces(self, query: str, *, limit: Optional[int] = None,
-                            client: Optional[GnosisClient] = None) -> List[Dict[str, Any]]:
+                            client: Optional[GnosisClient] = None,
+                            spaces: Optional[List[Dict[str, Any]]] = None,
+                            scope_of=None) -> List[Dict[str, Any]]:
         """Search every read space in parallel; one failing space never fails the rest.
 
         Returns ``[{"space", "label", "results": [...]}]`` for spaces with hits.
         LLM-free (use_llm=False) so it fits the prefetch hot path.
         """
         client = client or self._client
-        spaces = self._read_spaces
-        if not spaces or client is None or not query:
+        spaces = self._read_spaces if spaces is None else spaces
+        scope_of = scope_of or self._read_scope
+        if not spaces or client is None or not query or self._memory_off:
             return []
 
         def one(space: Dict[str, Any]) -> Dict[str, Any]:
             n = limit or int(space.get("limit") or 3)
             try:
-                hits = client.search(self._read_scope(space), query,
+                hits = client.search(scope_of(space), query,
                                      limit=max(1, min(n, 20)), use_llm=False)
             except Exception as e:  # a 403 or a slow space is skipped, not fatal
                 logger.debug("Gnosis read-space %s failed: %s", space.get("space_id"), e)
@@ -439,18 +520,23 @@ class GnosisMemoryProvider(MemoryProvider):
     def _start_top_memories_fetch(self) -> None:
         """Warm the top-memories cache for system_prompt_block (non-blocking)."""
         client = self._client
-        if client is None or self._top_count == 0:
+        if client is None or self._top_count == 0 or self._memory_off:
             return
+        scope, key = self._scope(), self._scope_key()
+        self._top_memories_key = key
 
         def _run():
             try:
                 response = client.list(
-                    self._scope(), page=1, page_size=self._top_count,
+                    scope, page=1, page_size=self._top_count,
                 )
-                self._top_memories = [
+                found = [
                     m.get("content", "") for m in response.get("results", [])
                     if m.get("content")
                 ]
+                if self._top_memories_key == key:
+                    # Only the scope still current may fill the prompt.
+                    self._top_memories = found
                 self._record_success()
             except Exception as e:
                 self._record_failure()
@@ -461,6 +547,10 @@ class GnosisMemoryProvider(MemoryProvider):
         t.start()
 
     def system_prompt_block(self) -> str:
+        if self._memory_off:
+            return ("# Gnosis Memory\n"
+                    + _COMPANY_OFF_MSG.format(company=self._company)
+                    + " Do not call the gnosis tools in this conversation.")
         header = (
             "# Gnosis Memory\n"
             f"Active. User: {self._user_id}. Tenant: {self._tenant_id}.\n"
@@ -480,7 +570,7 @@ class GnosisMemoryProvider(MemoryProvider):
         thread = self._top_memories_thread
         if thread and thread.is_alive():
             thread.join(timeout=_TOP_MEMORIES_WAIT_SECS)
-        if self._top_memories:
+        if self._top_memories and self._top_memories_key in (None, self._scope_key()):
             lines = "\n".join(f"- {m}" for m in self._top_memories)
             header += f"\nTop stored memories:\n{lines}"
         return header
@@ -499,7 +589,8 @@ class GnosisMemoryProvider(MemoryProvider):
 
     def _consume_prefetch_result(self, query: str) -> Optional[str]:
         with self._prefetch_lock:
-            if self._prefetch_query != query or not self._prefetch_done:
+            if (self._prefetch_query != query or not self._prefetch_done
+                    or self._prefetch_key != (self._scope_key(), query)):
                 return None
             result = self._prefetch_result
             self._prefetch_result = ""
@@ -530,22 +621,27 @@ class GnosisMemoryProvider(MemoryProvider):
         return "## Gnosis Memory\n" + "\n\n".join(parts)
 
     def _start_prefetch(self, query: str) -> None:
-        if not query or self._client is None or self._is_breaker_open():
+        if not query or self._client is None or self._memory_off or self._is_breaker_open():
             return
         client = self._client
+        # Everything the background read uses is taken now: a session switch
+        # mid-flight never sends this query to another company's space.
+        scope, key = self._scope(), (self._scope_key(), query)
+        spaces, read_scope = list(self._read_spaces), self._read_scope
         with self._prefetch_lock:
-            if self._prefetch_query == query:
+            if self._prefetch_key == key:
                 if self._prefetch_done:
                     return
                 if self._prefetch_thread and self._prefetch_thread.is_alive():
                     return
             self._prefetch_query = query
+            self._prefetch_key = key
             self._prefetch_result = ""
             self._prefetch_done = False
 
         def _search_block() -> str:
             """Raw vector search + legacy bullet rendering (the "search" path)."""
-            results = client.search(self._scope(), query, limit=10,
+            results = client.search(scope, query, limit=10,
                                     use_llm=self._recall_use_llm)
             lines = [r.get("content", "") for r in (results or [])
                      if r.get("content")]
@@ -557,10 +653,11 @@ class GnosisMemoryProvider(MemoryProvider):
             body = ""
             shared: Dict[str, str] = {}
             shared_thread = None
-            if self._read_spaces:
+            if spaces:
                 def _shared():
                     shared["block"] = self._render_shared(
-                        self._search_read_spaces(query, client=client))
+                        self._search_read_spaces(query, client=client, spaces=spaces,
+                                                 scope_of=read_scope))
                 shared_thread = threading.Thread(
                     target=_shared, daemon=True, name="gnosis-prefetch-shared")
                 shared_thread.start()
@@ -570,7 +667,7 @@ class GnosisMemoryProvider(MemoryProvider):
                     # supersession, graph-QA fusion, Chain-of-Note, …).
                     try:
                         sections = client.get_memory_context(
-                            self._scope(), query,
+                            scope, query,
                             include_short_term=False,
                             include_reasoning=False,
                             include_graph=True,
@@ -599,7 +696,7 @@ class GnosisMemoryProvider(MemoryProvider):
                 if extra:
                     body = f"{body}\n\n{extra}" if body else extra
             with self._prefetch_lock:
-                if self._prefetch_query == query:
+                if self._prefetch_key == key:
                     self._prefetch_result = body
                     self._prefetch_done = True
 
@@ -616,7 +713,8 @@ class GnosisMemoryProvider(MemoryProvider):
                 return cached
             self._start_prefetch(query)
             with self._prefetch_lock:
-                thread = self._prefetch_thread if self._prefetch_query == query else None
+                thread = (self._prefetch_thread
+                          if self._prefetch_key == (self._scope_key(), query) else None)
             if thread:
                 thread.join(timeout=_PREFETCH_WAIT_SECS)
             cached = self._consume_prefetch_result(query)
@@ -638,11 +736,12 @@ class GnosisMemoryProvider(MemoryProvider):
         messages: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Send the turn to gnosis for server-side fact extraction (non-blocking)."""
-        if self._client is None or self._is_breaker_open():
+        if self._client is None or self._memory_off or self._is_breaker_open():
             return
         if self._agent_context not in ("", "primary"):
             # Don't extract facts from cron/subagent/flush contexts.
             return
+        scope = self._scope()   # this turn's company, whatever comes next
 
         def _sync():
             client = self._client
@@ -650,7 +749,7 @@ class GnosisMemoryProvider(MemoryProvider):
                 return
             try:
                 client.add(
-                    self._scope(),
+                    scope,
                     messages=[
                         {"role": "user", "content": user_content},
                         {"role": "assistant", "content": assistant_content},
@@ -686,6 +785,9 @@ class GnosisMemoryProvider(MemoryProvider):
                 f"Gnosis backend not initialized: {err}. "
                 f"Set gnosis_url in gnosis.json and {TOKEN_ENV_VAR} in the environment."
             )})
+
+        if self._memory_off:
+            return tool_error(_COMPANY_OFF_MSG.format(company=self._company))
 
         if self._is_breaker_open():
             return json.dumps({"error": (

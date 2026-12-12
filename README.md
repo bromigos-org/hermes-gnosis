@@ -142,6 +142,42 @@ grants, a timeout) is skipped without tripping the circuit breaker. In
 `gnosis_search` results, shared hits carry `space` and `source` and no `id`,
 so `gnosis_update` and `gnosis_delete` can only reach the own space.
 
+### Memory kept apart per company
+
+One assistant can serve several companies (VECTOR, the person's own agent,
+answers about Bromigos and NOLGIA on one line). What it learns about one
+company must never surface in an answer about another, so memory can be kept
+per company:
+
+| Key (JSON file only) | Default | Meaning |
+|---|---|---|
+| `company_spaces` | `{}` | `{"<company slug>": {"space_id", "user_id"?, "agent_id"?, "visibility"?, "read_spaces"?}}`. Malformed entries (a slug that is not lower case letters, digits and dashes, no `space_id`) are dropped; `read_spaces` is held to the shape above. |
+| `session_company_pattern` | `-c-([a-z0-9][a-z0-9-]{0,62})$` | The regex matched against the Hermes session id; its first group is the company's slug. A pattern that does not compile or has no group falls back to the default. |
+
+The session id decides, on `initialize` and on every session switch:
+
+- **It names a company listed in `company_spaces`:** every write (`sync_turn`,
+  `gnosis_add`) and every read (the per-turn recall, the system prompt's top
+  memories, `gnosis_search`, `gnosis_list`, `gnosis_update`, `gnosis_delete`)
+  uses that company's space, and the only read spaces searched are that
+  entry's `read_spaces`. The top-level `space_id` and `read_spaces` are not
+  touched.
+- **It names a company not listed:** no memory for that session. Nothing is
+  read or written; the tools answer that no memory is kept for that company,
+  and the system prompt says so. It fails closed: another company's space is
+  never the fallback.
+- **It names no company:** the top-level settings, exactly as without
+  `company_spaces`.
+
+A recall prepared for one scope is never handed to another: the prefetch
+cache and the top memories are keyed by the scope, and a background write or
+read keeps the scope of the turn that started it even if the session switches
+meanwhile.
+
+The BRODEC bridge ends a company conversation's session id with `-c-<slug>`
+(`brodec-<room hash>-<n>-c-nolgia`); its conversations with no company keep
+their old ids.
+
 The token is `GNOSIS_SERVICE_TOKEN`. A non-empty token in the environment
 always wins over a plaintext `gnosis_token` in `gnosis.json`; the latter is
 accepted only as a compatibility fallback. `save_config()` strips

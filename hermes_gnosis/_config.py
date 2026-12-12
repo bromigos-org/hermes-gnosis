@@ -25,6 +25,17 @@ Mirrors the mem0 plugin's config pattern:
                     {"space_id": "vector", "user_id": "operator",
                      "label": "VECTOR's memory", "limit": 3,
                      "agent_id"?, "visibility"?}. Never written to.
+    company_spaces — memory kept apart per company (one assistant serving
+                    several companies): {"<company slug>": {"space_id",
+                    "user_id"?, "agent_id"?, "visibility"?, "read_spaces"?}}.
+                    A session whose id names a company (see
+                    session_company_pattern) writes and recalls only that
+                    company's space and searches only its read_spaces; a
+                    session naming a company not listed here keeps no memory
+                    at all. A session naming none uses the settings above.
+    session_company_pattern — the regex, matched against the session id,
+                    whose first group is the company's slug (default
+                    ``-c-([a-z0-9][a-z0-9-]{0,62})$``).
 
 ``gnosis_url`` may carry a path prefix (e.g. a policy proxy such as
 ``http://gnosis-gate:8080/gate``); requests go to ``<gnosis_url>/v1/...``.
@@ -38,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -50,6 +62,12 @@ DEFAULT_SPACE_ID = "hermes"
 DEFAULT_VISIBILITY = "private_user"
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_ADD_TIMEOUT = 30.0
+# How a session id names its company: the BRODEC bridge ends a company
+# conversation's session id with "-c-<slug>".
+DEFAULT_SESSION_COMPANY_PATTERN = r"-c-([a-z0-9][a-z0-9-]{0,62})$"
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_SPACE_KEYS = ("space_id", "user_id", "agent_id", "visibility")
+
 # Per-turn injected recall source: "context" runs gnosis's full read pipeline
 # (/v1/memory/context); "search" is the legacy raw vector top-k.
 DEFAULT_RECALL_MODE = "context"
@@ -79,6 +97,37 @@ def _read_spaces(value: Any) -> List[Dict[str, Any]]:
         return []
     return [dict(v) for v in value
             if isinstance(v, dict) and isinstance(v.get("space_id"), str) and v["space_id"]]
+
+
+def _company_spaces(value: Any) -> Dict[str, Dict[str, Any]]:
+    """Keep only well-formed company entries: a company slug mapped to an
+    object with a non-empty space_id. Unknown keys are dropped; read_spaces
+    is held to the same shape as the top-level one."""
+    if not isinstance(value, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for slug, entry in value.items():
+        if not (isinstance(slug, str) and _SLUG_RE.match(slug) and isinstance(entry, dict)):
+            continue
+        space = entry.get("space_id")
+        if not (isinstance(space, str) and space):
+            continue
+        kept = {k: entry[k] for k in _SPACE_KEYS if isinstance(entry.get(k), str) and entry[k]}
+        kept["read_spaces"] = _read_spaces(entry.get("read_spaces"))
+        out[slug] = kept
+    return out
+
+
+def _pattern(value: Any) -> str:
+    """The session-company regex, or the default when it is missing, does
+    not compile or has no group to take the slug from."""
+    if isinstance(value, str) and value:
+        try:
+            if re.compile(value).groups >= 1:
+                return value
+        except re.error:
+            pass
+    return DEFAULT_SESSION_COMPANY_PATTERN
 
 
 def load_config() -> Dict[str, Any]:
@@ -123,6 +172,8 @@ def load_config() -> Dict[str, Any]:
         config["gnosis_token"] = env_token
 
     config["read_spaces"] = _read_spaces(config.get("read_spaces"))
+    config["company_spaces"] = _company_spaces(config.get("company_spaces"))
+    config["session_company_pattern"] = _pattern(config.get("session_company_pattern"))
     config["timeout"] = _as_float(config.get("timeout"), DEFAULT_TIMEOUT)
     config["add_timeout"] = _as_float(config.get("add_timeout"), DEFAULT_ADD_TIMEOUT)
     return config
