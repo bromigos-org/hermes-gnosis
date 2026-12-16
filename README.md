@@ -151,7 +151,7 @@ per company:
 
 | Key (JSON file only) | Default | Meaning |
 |---|---|---|
-| `company_spaces` | `{}` | `{"<company slug>": {"space_id", "user_id"?, "agent_id"?, "visibility"?, "read_spaces"?}}`. Malformed entries (a slug that is not lower case letters, digits and dashes, no `space_id`) are dropped; `read_spaces` is held to the shape above. |
+| `company_spaces` | `{}` | `{"<company slug>": {"space_id", "user_id"?, "agent_id"?, "visibility"?, "read_spaces"?, "token_env"?}}`. Malformed entries (a slug that is not lower case letters, digits and dashes, no `space_id`) are dropped; `read_spaces` is held to the shape above. |
 | `session_company_pattern` | `-c-([a-z0-9][a-z0-9-]{0,62})$` | The regex matched against the Hermes session id; its first group is the company's slug. A pattern that does not compile or has no group falls back to the default. |
 
 The session id decides, on `initialize` and on every session switch:
@@ -168,6 +168,15 @@ The session id decides, on `initialize` and on every session switch:
   never the fallback.
 - **It names no company:** the top-level settings, exactly as without
   `company_spaces`.
+
+**A company's own token.** An entry may name `token_env`, the environment
+variable that holds that company's own service token (an upper-case name; the
+token itself is never in the file). That company's reads and writes then go with
+that token alone, so the service's gate can grant the company's spaces to it and
+to no shared token. Other companies keep `GNOSIS_SERVICE_TOKEN`. While the
+variable is empty (a token not yet issued), the company falls back to
+`GNOSIS_SERVICE_TOKEN` and the log says so once per switch, so a rollout can
+add the token first and take the shared grant away after.
 
 A recall prepared for one scope is never handed to another: the prefetch
 cache and the top memories are keyed by the scope, and a background write or

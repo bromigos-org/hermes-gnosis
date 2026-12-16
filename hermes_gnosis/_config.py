@@ -67,6 +67,7 @@ DEFAULT_ADD_TIMEOUT = 30.0
 DEFAULT_SESSION_COMPANY_PATTERN = r"-c-([a-z0-9][a-z0-9-]{0,62})$"
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _SPACE_KEYS = ("space_id", "user_id", "agent_id", "visibility")
+_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 # Per-turn injected recall source: "context" runs gnosis's full read pipeline
 # (/v1/memory/context); "search" is the legacy raw vector top-k.
@@ -114,6 +115,10 @@ def _company_spaces(value: Any) -> Dict[str, Dict[str, Any]]:
             continue
         kept = {k: entry[k] for k in _SPACE_KEYS if isinstance(entry.get(k), str) and entry[k]}
         kept["read_spaces"] = _read_spaces(entry.get("read_spaces"))
+        # The company's own service token, by the env var that holds it (never the token itself).
+        token_env = entry.get("token_env")
+        if isinstance(token_env, str) and _ENV_RE.match(token_env):
+            kept["token_env"] = token_env
         out[slug] = kept
     return out
 

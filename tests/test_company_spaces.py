@@ -57,7 +57,7 @@ class MemoryApp(RecordingApp):
         return [json.loads(r.content)["scope"]["space_id"] for r in self.requests if r.url.path == "/v1/memories"]
 
 
-def provider_for(app, session_id, monkeypatch, tmp_path, company_spaces=COMPANY_SPACES):
+def provider_for(app, session_id, monkeypatch, tmp_path, company_spaces=COMPANY_SPACES, create=None):
     monkeypatch.setattr(_config, "get_hermes_home", lambda: tmp_path)
     for k in ("GNOSIS_SPACE_ID", "GNOSIS_USER_ID"):
         monkeypatch.delenv(k, raising=False)
@@ -66,7 +66,7 @@ def provider_for(app, session_id, monkeypatch, tmp_path, company_spaces=COMPANY_
     (tmp_path / "gnosis.json").write_text(json.dumps({
         "space_id": "bromigo", "user_id": "bromigo", "read_spaces": TOP_READ_SPACES,
         "company_spaces": company_spaces, "top_memories": 5}))
-    monkeypatch.setattr(GnosisMemoryProvider, "_create_client", lambda self: make_client(app))
+    monkeypatch.setattr(GnosisMemoryProvider, "_create_client", create or (lambda self, token=None: make_client(app)))
     provider = GnosisMemoryProvider()
     provider.initialize(session_id)
     return provider
@@ -183,3 +183,44 @@ def test_custom_session_pattern(monkeypatch, tmp_path):
     (tmp_path / "gnosis.json").write_text(json.dumps(data))
     provider.initialize("nolgia::chat-7")
     assert provider._space_id == "vector-nolgia"
+
+
+def test_a_company_with_its_own_token_reads_and_writes_with_it_alone(monkeypatch, tmp_path):
+    """BROMI-137: NOLGIA's VECTOR reaches kb-nolgia with its own token, so the
+    gate can take kb-nolgia away from the shared token."""
+    app = MemoryApp()
+    used = []
+    spaces = {**COMPANY_SPACES, "nolgia": {**COMPANY_SPACES["nolgia"], "token_env": "GNOSIS_NOLGIA_TOKEN"}}
+    monkeypatch.setenv("GNOSIS_NOLGIA_TOKEN", "nolgia-token")
+
+    def create(self, token=None):
+        used.append(token)
+        return make_client(app)
+
+    provider = provider_for(app, "brodec-0123456789abcdef-0-c-nolgia", monkeypatch, tmp_path, company_spaces=spaces, create=create)
+    assert used == [None, "nolgia-token"], "the shared client, then NOLGIA's own"
+    used.remove(None)
+    assert used == ["nolgia-token"]
+    nolgia = provider._client
+    assert nolgia is not provider._base_client
+    provider.on_session_switch("brodec-0123456789abcdef-2-c-bromigos")
+    assert provider._client is provider._base_client, "a company without its own token keeps the shared one"
+    provider.on_session_switch("brodec-0123456789abcdef-3-c-nolgia")
+    assert provider._client is nolgia and used == ["nolgia-token"], "one client per token, made once"
+
+
+def test_an_empty_company_token_falls_back_to_the_shared_one(monkeypatch, tmp_path):
+    app = MemoryApp()
+    spaces = {**COMPANY_SPACES, "nolgia": {**COMPANY_SPACES["nolgia"], "token_env": "GNOSIS_NOLGIA_TOKEN"}}
+    monkeypatch.delenv("GNOSIS_NOLGIA_TOKEN", raising=False)
+    provider = provider_for(app, "brodec-0123456789abcdef-0-c-nolgia", monkeypatch, tmp_path, company_spaces=spaces)
+    assert provider._client is provider._base_client
+    seen = _everything_seen(provider)
+    assert "NOLGIA kb page" in seen
+
+
+def test_token_env_is_kept_only_as_an_env_var_name():
+    kept = _config._company_spaces({"nolgia": {"space_id": "vector-nolgia", "token_env": "GNOSIS_NOLGIA_TOKEN"},
+                                    "other": {"space_id": "x", "token_env": "not a name; rm -rf"}})
+    assert kept["nolgia"]["token_env"] == "GNOSIS_NOLGIA_TOKEN"
+    assert "token_env" not in kept["other"]
