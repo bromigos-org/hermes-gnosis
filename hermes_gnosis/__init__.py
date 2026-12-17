@@ -34,7 +34,13 @@ Behavioral settings (live in $HERMES_HOME/gnosis.json, set via
                 "visibility"?}]. Writes only ever go to space_id.
   company_spaces — memory kept apart per company, for one assistant that
                 serves several: {"<slug>": {"space_id", "user_id"?,
-                "agent_id"?, "visibility"?, "read_spaces"?}}. A session whose
+                "agent_id"?, "visibility"?, "read_spaces"?, "token_env"?}}.
+                token_env names the env var holding that company's own service
+                token: its reads and writes then go with that token alone, so
+                the service's gate can grant the company's spaces to it and to
+                no shared token (a token_env set but empty falls back to
+                GNOSIS_SERVICE_TOKEN, with a warning, so a rollout is
+                staged). A session whose
                 id names a company (session_company_pattern, default
                 "-c-<slug>" at the end) writes and recalls only that company's
                 space and searches only its read_spaces; one naming a company
@@ -51,6 +57,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import logging
 import threading
 import time
@@ -205,6 +212,9 @@ class GnosisMemoryProvider(MemoryProvider):
     def __init__(self):
         self._config: Dict[str, Any] = {}
         self._client: Optional[GnosisClient] = None
+        # The client of GNOSIS_SERVICE_TOKEN, and one per company token_env.
+        self._base_client: Optional[GnosisClient] = None
+        self._company_clients: Dict[str, GnosisClient] = {}
         self._init_error = ""
         self._user_id = DEFAULT_USER_ID
         self._agent_id = DEFAULT_AGENT_ID
@@ -313,18 +323,38 @@ class GnosisMemoryProvider(MemoryProvider):
         # Skip writes for non-primary contexts (cron system prompts would
         # corrupt user representations — see the ABC docstring).
         self._agent_context = kwargs.get("agent_context") or "primary"
-        self._client = self._create_client()
+        self._base_client = self._create_client()
+        self._company_clients = {}
+        self._client = self._client_for_scope()
         if self._client and not self._atexit_registered:
             atexit.register(self._shutdown_client)
             self._atexit_registered = True
         if self._client:
             self._start_top_memories_fetch()
 
-    def _create_client(self) -> Optional[GnosisClient]:
+    def _client_for_scope(self) -> Optional[GnosisClient]:
+        """The client of the current company's own token (company_spaces
+        token_env), else the base client."""
+        entry = (self._config.get("company_spaces") or {}).get(self._company) if self._company else None
+        env = entry.get("token_env") if isinstance(entry, dict) else None
+        if not env or self._base_client is None:
+            return self._base_client
+        if env not in self._company_clients:
+            token = os.environ.get(env, "").strip()
+            if not token:
+                logger.warning("Gnosis: %s is empty, so %s's memory goes with GNOSIS_SERVICE_TOKEN", env, self._company)
+                return self._base_client
+            client = self._create_client(token)
+            if client is None:
+                return self._base_client
+            self._company_clients[env] = client
+        return self._company_clients[env]
+
+    def _create_client(self, token: Optional[str] = None) -> Optional[GnosisClient]:
         try:
             return GnosisClient(
                 self._config.get("gnosis_url", ""),
-                self._config.get("gnosis_token", ""),
+                token if token is not None else self._config.get("gnosis_token", ""),
                 timeout=float(self._config.get("timeout", 10.0)),
                 add_timeout=float(self._config.get("add_timeout", 30.0)),
             )
@@ -350,6 +380,8 @@ class GnosisMemoryProvider(MemoryProvider):
                 self._prefetch_key = None
                 self._prefetch_result = ""
                 self._prefetch_done = False
+        if self._base_client is not None:
+            self._client = self._client_for_scope()
         if changed:
             # The system prompt's top memories were the previous scope's.
             self._top_memories = []
@@ -911,12 +943,13 @@ class GnosisMemoryProvider(MemoryProvider):
     # -- Shutdown --------------------------------------------------------------------
 
     def _shutdown_client(self) -> None:
-        try:
-            if self._client:
-                self._client.close()
-                self._client = None
-        except Exception:
-            pass
+        for client in {id(c): c for c in [self._client, self._base_client, *self._company_clients.values()] if c}.values():
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._client = self._base_client = None
+        self._company_clients = {}
 
     def shutdown(self) -> None:
         for t in (self._prefetch_thread, self._sync_thread, self._top_memories_thread):
